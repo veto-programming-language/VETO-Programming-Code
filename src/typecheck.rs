@@ -156,13 +156,40 @@ pub fn check_program(prog: &Program, file: &str, bag: &mut ErrorBag) {
         "irq_pop_key",
         "gfx_clear",
         "gfx_present",
+        "read_cr0",
+        "read_cr2",
+        "read_cr3",
+        "read_cr4",
+        "wbinvd",
+        "rdtsc",
+        "read_irq_frame",
+        "mfence",
+        "sfence",
+        "lfence",
+        "compiler_fence",
+        "swapgs",
+        "serial_init",
     ] {
         fn_sigs.insert(name.into(), (vec![], VetoType::Int));
     }
-    fn_sigs.insert("vga_print".into(), (vec![(VetoType::Int, false), (VetoType::Int, false), (VetoType::Str, false), (VetoType::Int, false)], VetoType::Int));
+    fn_sigs.insert(
+        "serial_print".into(),
+        (vec![(VetoType::Str, false)], VetoType::Int),
+    );
+    fn_sigs.insert(
+        "vga_print".into(),
+        (
+            vec![
+                (VetoType::Int, false),
+                (VetoType::Int, false),
+                (VetoType::Str, false),
+                (VetoType::Int, false),
+            ],
+            VetoType::Int,
+        ),
+    );
     for (name, argc) in [
         ("vga_poke", 3),
-
         ("vga_set_cursor", 2),
         ("port_out8", 2),
         ("port_in8", 1),
@@ -176,6 +203,35 @@ pub fn check_program(prog: &Program, file: &str, bag: &mut ErrorBag) {
         ("gfx_draw_vline", 5),
         ("gfx_draw_enemy", 3),
         ("gfx_draw_gun", 2),
+        ("write_cr0", 1),
+        ("write_cr3", 1),
+        ("write_cr4", 1),
+        ("rdmsr", 1),
+        ("wrmsr", 3),
+        ("lgdt", 2),
+        ("lidt", 2),
+        ("ltr", 1),
+        ("invlpg", 1),
+        ("cpuid_eax", 1),
+        ("cpuid_ebx", 1),
+        ("cpuid_ecx", 1),
+        ("cpuid_edx", 1),
+        ("atomic_load", 1),
+        ("atomic_store", 2),
+        ("atomic_cas", 3),
+        ("atomic_fetch_add", 2),
+        ("per_cpu_read32", 1),
+        ("per_cpu_write32", 2),
+        ("mem_read16", 1),
+        ("mem_write16", 2),
+        ("phys_to_virt", 1),
+        ("virt_to_phys", 1),
+        ("dma_check_region", 2),
+        ("assert_aligned", 2),
+        ("serial_write_byte", 1),
+        ("pci_read32", 4),
+        ("pci_write32", 5),
+        ("kernel_panic", 1),
     ] {
         fn_sigs.insert(
             name.into(),
@@ -382,7 +438,7 @@ fn check_stmts(
                 value,
             } => {
                 let idx_ty = infer_expr(index, file, *line, scopes, structs, fn_sigs, bag);
-                let val_ty = infer_expr(value, file, *line, scopes, structs, fn_sigs, bag);
+                let _val_ty = infer_expr(value, file, *line, scopes, structs, fn_sigs, bag);
                 if idx_ty != VetoType::Int {
                     bag.push(
                         Stage::TypeCheck,
@@ -668,7 +724,11 @@ fn infer_expr(
                 );
                 VetoType::Int
             }
-            Some(VetoType::Array(_)) | Some(VetoType::Str) | Some(VetoType::Int) if field == "len" => VetoType::Int,
+            Some(VetoType::Array(_)) | Some(VetoType::Str) | Some(VetoType::Int)
+                if field == "len" =>
+            {
+                VetoType::Int
+            }
             Some(other) => {
                 bag.push(
                     Stage::TypeCheck,

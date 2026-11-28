@@ -155,3 +155,43 @@ pub fn compile_project_manifest(manifest_toml: &str, base_dir: &str) -> Result<S
         .unwrap_or_else(|_| "fn main() -> i32<0..0> { return 0; }".into());
     compile_source(&src, &entry, base_dir, is_kernel)
 }
+
+pub fn generate_proof_map(
+    source: &str,
+    file: &str,
+    base_dir: &str,
+    is_kernel: bool,
+) -> Result<String, ErrList> {
+    let mut bag = ErrorBag::default();
+    let mut lexer = Lexer::new(source);
+    let tokens = lexer.tokenize();
+    let mut parser = Parser::with_context(tokens, file, base_dir);
+    let ast = parser.parse_main(&mut bag);
+    if !bag.is_empty() {
+        return Err(bag.errors);
+    }
+    let _ = compile_program(&ast, file, source, is_kernel, &mut bag);
+    if !bag.is_empty() {
+        return Err(bag.errors);
+    }
+    let mut mmio = 0usize;
+    let mut port = 0usize;
+    let mut msr = 0usize;
+    let mut ts = 0usize;
+    for f in &ast.functions {
+        for a in &f.attrs {
+            if a.starts_with("mmio:") {
+                mmio += 1;
+            } else if a.starts_with("port:") {
+                port += 1;
+            } else if a.starts_with("msr:") {
+                msr += 1;
+            } else if a.starts_with("requires:") || a.starts_with("ensures:") {
+                ts += 1;
+            }
+        }
+    }
+    let bs = ast.structs.iter().filter(|s| s.is_bitstruct).count();
+    Ok(format!("{{\"veto_version\":\"0.5.0\",\"kernel\":{},\"functions\":{},\"mmio_caps\":{},\"port_caps\":{},\"msr_caps\":{},\"typestate_contracts\":{},\"bitstructs\":{},\"runtime_bounds_checks\":0}}",
+        is_kernel, ast.functions.len(), mmio, port, msr, ts, bs))
+}

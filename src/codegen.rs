@@ -71,7 +71,7 @@ fn check_execution_contexts(
     let is_irq = func
         .attrs
         .iter()
-        .any(|a| a == "interrupt" || a == "irq_safe");
+        .any(|a| a == "interrupt" || a == "irq_safe" || a.starts_with("exception:"));
     let is_no_alloc = is_irq || func.attrs.iter().any(|a| a == "no_alloc");
     let is_lock_free = is_irq || func.attrs.iter().any(|a| a == "lock_free");
     if !is_irq && !is_no_alloc && !is_lock_free {
@@ -531,8 +531,52 @@ fn check_typestate(
                 for a in args {
                     eval_call_states(program, a, caller, states, file, line, bag);
                 }
-                if name == "idt_init" {
+                if name == "idt_init" || name == "lidt" {
                     states.insert("IdtReady".to_string());
+                } else if name == "lgdt" {
+                    states.insert("GdtReady".to_string());
+                } else if name == "write_cr3" {
+                    states.insert("Cr3Loaded".to_string());
+                } else if name == "write_cr0" {
+                    let (e1, e2, e3) = (HashMap::new(), HashMap::new(), HashMap::new());
+                    let pg = args
+                        .first()
+                        .map(|a| {
+                            eval_expr_range(a, &e1, &e2, &e3)
+                                .map(|(_, h)| (h as u64 & 0x8000_0000) != 0)
+                                .unwrap_or(true)
+                        })
+                        .unwrap_or(false);
+                    if pg {
+                        if !states.contains("GdtReady") || !states.contains("Cr3Loaded") {
+                            bag.push(Stage::Verifier, file, line, format!("Typestate error in '{}': enabling Paging via 'write_cr0' requires 'GdtReady' and 'Cr3Loaded'!", caller.name));
+                        }
+                        states.insert("PagingOn".to_string());
+                    }
+                } else if name == "invlpg" {
+                    if !states.contains("PagingOn") {
+                        bag.push(
+                            Stage::Verifier,
+                            file,
+                            line,
+                            format!(
+                                "Typestate error in '{}': 'invlpg()' requires 'PagingOn'!",
+                                caller.name
+                            ),
+                        );
+                    }
+                } else if name == "ltr" {
+                    if !states.contains("GdtReady") {
+                        bag.push(
+                            Stage::Verifier,
+                            file,
+                            line,
+                            format!(
+                                "Typestate error in '{}': 'ltr()' requires 'GdtReady'!",
+                                caller.name
+                            ),
+                        );
+                    }
                 } else if name == "cpu_cli" {
                     states.insert("IrqDisabled".to_string());
                 } else if name == "cpu_sti" {
@@ -955,7 +999,7 @@ fn check_hw_contracts(
     if let Expr::Call(name, args) = expr {
         if let Some(callee) = program.functions.iter().find(|f| f.name == *name) {
             for attr in &callee.attrs {
-                for (prefix, tag) in [("mmio:", "#[mmio"), ("port:", "#[port")] {
+                for (prefix, tag) in [("mmio:", "#[mmio"), ("port:", "#[port"), ("msr:", "#[msr")] {
                     if let Some(rest) = attr.strip_prefix(prefix) {
                         if let Some((lo_s, hi_s)) = rest.split_once("..") {
                             if let (Ok(lo), Ok(hi)) = (lo_s.parse::<i128>(), hi_s.parse::<i128>()) {
@@ -984,7 +1028,12 @@ fn check_hw_contracts(
         }
         let is_mem = matches!(
             name.as_str(),
-            "mem_read8" | "mem_write8" | "mem_read32" | "mem_write32"
+            "mem_read8"
+                | "mem_write8"
+                | "mem_read16"
+                | "mem_write16"
+                | "mem_read32"
+                | "mem_write32"
         );
         let is_port = matches!(name.as_str(), "port_in8" | "port_out8");
         if (is_mem || is_port) && !args.is_empty() {
@@ -1065,6 +1114,288 @@ fn check_hw_contracts(
                     line,
                     format!("Call to 'vga_set_cursor' is forbidden without #[port(0x3D4..0x3D5)] capability on function '{}'!", func.name),
                 );
+            }
+        }
+        if matches!(name.as_str(), "rdmsr" | "wrmsr") && !args.is_empty() {
+            let mut allowed: Vec<(i128, i128)> = Vec::new();
+            for a in &func.attrs {
+                if let Some(r) = a.strip_prefix("msr:") {
+                    if let Some((l, h)) = r.split_once("..") {
+                        if let (Ok(lo), Ok(hi)) = (l.parse::<i128>(), h.parse::<i128>()) {
+                            allowed.push((lo, hi));
+                        }
+                    }
+                }
+            }
+            if allowed.is_empty() {
+                bag.push(
+                    Stage::Verifier,
+                    file,
+                    line,
+                    format!(
+                        "Call to '{}' requires #[msr(lo..hi)] on '{}'!",
+                        name, func.name
+                    ),
+                );
+            } else if let Ok((amin, amax)) =
+                eval_expr_range(args.first().unwrap(), env, arrays, sigs)
+            {
+                if !allowed.iter().any(|(lo, hi)| amin >= *lo && amax <= *hi) {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!(
+                            "MSR violation: '{}' accesses [0x{:X}..0x{:X}]!",
+                            name, amin, amax
+                        ),
+                    );
+                }
+            }
+        }
+        if name == "ltr" && !args.is_empty() {
+            if let Ok((smin, smax)) = eval_expr_range(args.first().unwrap(), env, arrays, sigs) {
+                if smin <= 0 || smax > 65535 || (smin == smax && smin % 8 != 0) {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!("Invalid TSS selector [{}..{}] in 'ltr()'!", smin, smax),
+                    );
+                }
+            }
+        }
+        if name == "read_irq_frame" {
+            if !func
+                .attrs
+                .iter()
+                .any(|a| a == "interrupt" || a.starts_with("exception:"))
+            {
+                bag.push(Stage::Verifier, file, line, format!("Call to 'read_irq_frame()' is only allowed inside #[interrupt] or #[exception(N)] handlers (in '{}')!", func.name));
+            }
+        }
+        if matches!(
+            name.as_str(),
+            "atomic_load" | "atomic_store" | "atomic_cas" | "atomic_fetch_add"
+        ) && !args.is_empty()
+        {
+            if let Ok((amin, amax)) = eval_expr_range(args.first().unwrap(), env, arrays, sigs) {
+                if amin <= 0 || (amin == amax && amin % 4 != 0) {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!(
+                            "Unaligned or null atomic address [0x{:X}..0x{:X}] in '{}'!",
+                            amin, amax, name
+                        ),
+                    );
+                }
+            }
+        }
+        if matches!(name.as_str(), "per_cpu_read32" | "per_cpu_write32") && !args.is_empty() {
+            if let Ok((omin, omax)) = eval_expr_range(args.first().unwrap(), env, arrays, sigs) {
+                if omin < 0 || omax >= 4096 || (omin == omax && omin % 4 != 0) {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!("Invalid Per-CPU offset [{}..{}] in '{}'!", omin, omax, name),
+                    );
+                }
+            }
+        }
+        if matches!(name.as_str(), "mem_read16" | "mem_write16") && !args.is_empty() {
+            if let Ok((amin, amax)) = eval_expr_range(args.first().unwrap(), env, arrays, sigs) {
+                if amin == amax && amin % 2 != 0 {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!("Unaligned 16-bit MMIO address 0x{:X} in '{}'!", amin, name),
+                    );
+                }
+            }
+        }
+        if name == "dma_check_region" && args.len() == 2 {
+            let mut it = args.iter();
+            let (a0, a1) = (it.next().unwrap(), it.next().unwrap());
+            if let (Ok((amin, amax)), Ok((lmin, lmax))) = (
+                eval_expr_range(a0, env, arrays, sigs),
+                eval_expr_range(a1, env, arrays, sigs),
+            ) {
+                if lmin <= 0 || amin < 0 || (amin >> 12) != ((amax + lmax - 1) >> 12) {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!(
+                            "DMA boundary violation: [0x{:X}..0x{:X}] crosses 4KB page boundary!",
+                            amin,
+                            amax + lmax - 1
+                        ),
+                    );
+                }
+            }
+        }
+        if name == "phys_to_virt" && !args.is_empty() {
+            if let Ok((_, amax)) = eval_expr_range(args.first().unwrap(), env, arrays, sigs) {
+                if amax >= 0x0001_0000_0000_0000 {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!("Invalid physical address 0x{:X} in 'phys_to_virt()'!", amax),
+                    );
+                }
+            }
+        }
+        if name == "virt_to_phys" && !args.is_empty() {
+            if let Ok((amin, _)) = eval_expr_range(args.first().unwrap(), env, arrays, sigs) {
+                if (amin as u128) < 0xFFFF_8000_0000_0000 {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!(
+                            "Non-higher-half virtual address 0x{:X} in 'virt_to_phys()'!",
+                            amin
+                        ),
+                    );
+                }
+            }
+        }
+        if func.attrs.iter().any(|a| a == "pure" || a == "no_panic") {
+            let impure = matches!(
+                name.as_str(),
+                "mem_write8"
+                    | "mem_write16"
+                    | "mem_write32"
+                    | "port_out8"
+                    | "wrmsr"
+                    | "write_cr0"
+                    | "write_cr3"
+                    | "write_cr4"
+                    | "lgdt"
+                    | "lidt"
+                    | "ltr"
+                    | "cpu_cli"
+                    | "cpu_sti"
+                    | "cpu_halt"
+                    | "cpu_reboot"
+                    | "atomic_store"
+                    | "atomic_cas"
+                    | "atomic_fetch_add"
+                    | "per_cpu_write32"
+                    | "swapgs"
+                    | "kernel_panic"
+                    | "serial_init"
+                    | "serial_write_byte"
+                    | "serial_print"
+                    | "pci_write32"
+            );
+            if impure {
+                bag.push(
+                    Stage::Verifier,
+                    file,
+                    line,
+                    format!(
+                        "Contract #[pure]/#[no_panic] in '{}' forbids side-effecting call '{}'!",
+                        func.name, name
+                    ),
+                );
+            }
+        }
+        if name == "assert_aligned" && args.len() == 2 {
+            let mut it = args.iter();
+            let (a0, a1) = (it.next().unwrap(), it.next().unwrap());
+            if let (Ok((amin, amax)), Ok((al_min, al_max))) = (
+                eval_expr_range(a0, env, arrays, sigs),
+                eval_expr_range(a1, env, arrays, sigs),
+            ) {
+                if al_min <= 0
+                    || al_min != al_max
+                    || (al_min & (al_min - 1)) != 0
+                    || amin != amax
+                    || amin % al_min != 0
+                {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!(
+                            "Alignment proof failed: [0x{:X}..0x{:X}] is not proven aligned to {}!",
+                            amin, amax, al_min
+                        ),
+                    );
+                }
+            }
+        }
+        if func.attrs.iter().any(|a| a == "naked") {
+            let allowed = matches!(name.as_str(), "cpu_cli" | "cpu_sti" | "cpu_halt" | "swapgs");
+            if !allowed {
+                bag.push(
+                    Stage::Verifier,
+                    file,
+                    line,
+                    format!("Naked function '{}' cannot call '{}'!", func.name, name),
+                );
+            }
+        }
+        if matches!(
+            name.as_str(),
+            "serial_init" | "serial_write_byte" | "serial_print"
+        ) {
+            let ok = func.attrs.iter().any(|a| {
+                a.strip_prefix("port:")
+                    .and_then(|r| r.split_once(".."))
+                    .and_then(|(l, h)| Some((l.parse::<i128>().ok()?, h.parse::<i128>().ok()?)))
+                    .map(|(lo, hi)| lo <= 0x3F8 && hi >= 0x3FD)
+                    .unwrap_or(false)
+            });
+            if !ok {
+                bag.push(
+                    Stage::Verifier,
+                    file,
+                    line,
+                    format!(
+                        "Call to '{}' requires #[port(0x3F8..0x3FD)] on '{}'!",
+                        name, func.name
+                    ),
+                );
+            }
+        }
+        if matches!(name.as_str(), "pci_read32" | "pci_write32") && args.len() >= 4 {
+            let ok = func.attrs.iter().any(|a| {
+                a.strip_prefix("port:")
+                    .and_then(|r| r.split_once(".."))
+                    .and_then(|(l, h)| Some((l.parse::<i128>().ok()?, h.parse::<i128>().ok()?)))
+                    .map(|(lo, hi)| lo <= 0xCF8 && hi >= 0xCFF)
+                    .unwrap_or(false)
+            });
+            if !ok {
+                bag.push(
+                    Stage::Verifier,
+                    file,
+                    line,
+                    format!(
+                        "Call to '{}' requires #[port(0xCF8..0xCFF)] on '{}'!",
+                        name, func.name
+                    ),
+                );
+            }
+            if let Ok((omin, omax)) = eval_expr_range(&args[3], env, arrays, sigs) {
+                if omin < 0 || omax > 252 || (omin == omax && omin % 4 != 0) {
+                    bag.push(
+                        Stage::Verifier,
+                        file,
+                        line,
+                        format!(
+                            "Invalid PCI register offset [{}..{}] in '{}'!",
+                            omin, omax, name
+                        ),
+                    );
+                }
             }
         }
         if name == "cpu_reboot" {
@@ -1299,9 +1630,7 @@ fn emit_stmts(
                 if name == "boxes" {
                     out.push_str(&format!(
                         "{}struct LayoutBox {}[{}] = {{{{0}}}};\n",
-                        indent,
-                        name,
-                        len
+                        indent, name, len
                     ));
                 } else {
                     out.push_str(&format!(
@@ -1893,6 +2222,7 @@ subj_lo, subj_hi, cur
                 }
             }
             Stmt::Return { line, expr } => {
+                check_hw_contracts(program, expr, func, env, arrays, sigs, file, *line, bag);
                 if func.ret_min != i64::MIN || func.ret_max != i64::MAX {
                     match eval_expr_range(expr, env, arrays, sigs) {
                         Ok((ret_lo, ret_hi)) => {
@@ -1942,6 +2272,50 @@ int32_t mem_write32(int32_t addr, int32_t val) { *(volatile int32_t *)(uintptr_t
 int32_t cpu_cli(void) { __asm__ volatile ("cli"); return 0; }
 int32_t cpu_sti(void) { __asm__ volatile ("sti"); return 0; }
 int32_t cpu_halt(void) { __asm__ volatile ("hlt"); return 0; }
+int32_t read_cr0(void) { uint32_t v; __asm__ volatile ("mov %%cr0, %0" : "=r"(v)); return (int32_t)v; }
+int32_t write_cr0(int32_t v) { __asm__ volatile ("mov %0, %%cr0" : : "r"((uint32_t)v) : "memory"); return 0; }
+int32_t read_cr2(void) { uint32_t v; __asm__ volatile ("mov %%cr2, %0" : "=r"(v)); return (int32_t)v; }
+int32_t read_cr3(void) { uint32_t v; __asm__ volatile ("mov %%cr3, %0" : "=r"(v)); return (int32_t)v; }
+int32_t write_cr3(int32_t v) { __asm__ volatile ("mov %0, %%cr3" : : "r"((uint32_t)v) : "memory"); return 0; }
+int32_t read_cr4(void) { uint32_t v; __asm__ volatile ("mov %%cr4, %0" : "=r"(v)); return (int32_t)v; }
+int32_t write_cr4(int32_t v) { __asm__ volatile ("mov %0, %%cr4" : : "r"((uint32_t)v) : "memory"); return 0; }
+int32_t rdmsr(int32_t msr) { uint32_t lo, hi; __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"((uint32_t)msr)); return (int32_t)lo; }
+int32_t wrmsr(int32_t msr, int32_t lo, int32_t hi) { __asm__ volatile ("wrmsr" : : "c"((uint32_t)msr), "a"((uint32_t)lo), "d"((uint32_t)hi)); return 0; }
+struct __attribute__((packed)) veto_desc_ptr { uint16_t limit; uint32_t base; };
+int32_t lgdt(int32_t base, int32_t limit) { struct veto_desc_ptr p = { (uint16_t)limit, (uint32_t)base }; __asm__ volatile ("lgdt (%0)" : : "r"(&p) : "memory"); return 0; }
+int32_t lidt(int32_t base, int32_t limit) { struct veto_desc_ptr p = { (uint16_t)limit, (uint32_t)base }; __asm__ volatile ("lidt (%0)" : : "r"(&p) : "memory"); return 0; }
+int32_t ltr(int32_t sel) { uint16_t s = (uint16_t)sel; __asm__ volatile ("ltr %0" : : "r"(s)); return 0; }
+int32_t invlpg(int32_t addr) { __asm__ volatile ("invlpg (%0)" : : "r"((uintptr_t)addr) : "memory"); return 0; }
+int32_t wbinvd(void) { __asm__ volatile ("wbinvd" : : : "memory"); return 0; }
+int32_t rdtsc(void) { uint32_t lo, hi; __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi)); return (int32_t)lo; }
+int32_t cpuid_eax(int32_t leaf) { uint32_t a, b, c, d; __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf)); return (int32_t)a; }
+int32_t cpuid_ebx(int32_t leaf) { uint32_t a, b, c, d; __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf)); return (int32_t)b; }
+int32_t cpuid_ecx(int32_t leaf) { uint32_t a, b, c, d; __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf)); return (int32_t)c; }
+int32_t cpuid_edx(int32_t leaf) { uint32_t a, b, c, d; __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(leaf)); return (int32_t)d; }
+int32_t read_irq_frame(void) { uint32_t sp; __asm__ volatile ("mov %%ebp, %0" : "=r"(sp)); return (int32_t)sp; }
+int32_t atomic_load(int32_t addr) { return __atomic_load_n((volatile int32_t *)(uintptr_t)addr, __ATOMIC_SEQ_CST); }
+int32_t atomic_store(int32_t addr, int32_t val) { __atomic_store_n((volatile int32_t *)(uintptr_t)addr, val, __ATOMIC_SEQ_CST); return 0; }
+int32_t atomic_cas(int32_t addr, int32_t exp, int32_t des) { int32_t e = exp; return __atomic_compare_exchange_n((volatile int32_t *)(uintptr_t)addr, &e, des, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) ? 1 : 0; }
+int32_t atomic_fetch_add(int32_t addr, int32_t delta) { return __atomic_fetch_add((volatile int32_t *)(uintptr_t)addr, delta, __ATOMIC_SEQ_CST); }
+int32_t mfence(void) { __asm__ volatile ("mfence" : : : "memory"); return 0; }
+int32_t sfence(void) { __asm__ volatile ("sfence" : : : "memory"); return 0; }
+int32_t lfence(void) { __asm__ volatile ("lfence" : : : "memory"); return 0; }
+int32_t compiler_fence(void) { __asm__ volatile ("" : : : "memory"); return 0; }
+int32_t per_cpu_read32(int32_t off) { uint32_t v; __asm__ volatile ("movl %%gs:(%1), %0" : "=r"(v) : "r"((uint32_t)off)); return (int32_t)v; }
+int32_t per_cpu_write32(int32_t off, int32_t val) { __asm__ volatile ("movl %0, %%gs:(%1)" : : "r"((uint32_t)val), "r"((uint32_t)off) : "memory"); return 0; }
+int32_t swapgs(void) { __asm__ volatile ("swapgs" : : : "memory"); return 0; }
+int32_t mem_read16(int32_t addr) { return (int32_t)(*(volatile uint16_t *)(uintptr_t)addr); }
+int32_t mem_write16(int32_t addr, int32_t val) { *(volatile uint16_t *)(uintptr_t)addr = (uint16_t)(val & 0xFFFF); return 0; }
+int64_t phys_to_virt(int64_t p) { return p + (int64_t)0xFFFF800000000000ULL; }
+int64_t virt_to_phys(int64_t v) { return v - (int64_t)0xFFFF800000000000ULL; }
+int32_t dma_check_region(int32_t addr, int32_t len) { (void)addr; (void)len; return 1; }
+int32_t assert_aligned(int32_t addr, int32_t align) { (void)addr; (void)align; return 1; }
+int32_t serial_init(void) { port_out8(0x3F9, 0x00); port_out8(0x3FB, 0x80); port_out8(0x3F8, 0x03); port_out8(0x3F9, 0x00); port_out8(0x3FB, 0x03); port_out8(0x3FA, 0xC7); return 0; }
+int32_t serial_write_byte(int32_t b) { while ((port_in8(0x3FD) & 0x20) == 0) {} port_out8(0x3F8, b); return 0; }
+int32_t serial_print(const char *s) { for (int32_t i = 0; s[i] != 0; i++) serial_write_byte((uint8_t)s[i]); return 0; }
+int32_t pci_read32(int32_t bus, int32_t slot, int32_t func, int32_t off) { uint32_t addr = 0x80000000U | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) | ((uint32_t)func << 8) | ((uint32_t)off & 0xFC); __asm__ volatile ("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8)); uint32_t v; __asm__ volatile ("inl %1, %0" : "=a"(v) : "Nd"((uint16_t)0xCFC)); return (int32_t)v; }
+int32_t pci_write32(int32_t bus, int32_t slot, int32_t func, int32_t off, int32_t val) { uint32_t addr = 0x80000000U | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) | ((uint32_t)func << 8) | ((uint32_t)off & 0xFC); __asm__ volatile ("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8)); __asm__ volatile ("outl %0, %1" : : "a"((uint32_t)val), "Nd"((uint16_t)0xCFC)); return 0; }
+int32_t kernel_panic(int32_t code) { __asm__ volatile ("cli"); for(;;) __asm__ volatile ("hlt"); return code; }
 int32_t cpu_reboot(void) { uint8_t g = 2; while (g & 2) __asm__ volatile ("inb %1, %0" : "=a"(g) : "Nd"((uint16_t)0x64)); __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0xFE), "Nd"((uint16_t)0x64)); return 0; }
 struct idt_entry { uint16_t base_lo; uint16_t sel; uint8_t always0; uint8_t flags; uint16_t base_hi; } __attribute__((packed));
 struct idt_ptr { uint16_t limit; uint32_t base; } __attribute__((packed));
@@ -2186,6 +2560,259 @@ pub fn compile_program(
             ret_max: 0,
         },
     );
+    for n in ["read_cr0", "read_cr2", "read_cr3", "read_cr4", "rdtsc"] {
+        sigs.insert(
+            n.into(),
+            FnSig {
+                params: vec![],
+                ret_min: 0,
+                ret_max: u32::MAX as i64,
+            },
+        );
+    }
+    sigs.insert(
+        "wbinvd".into(),
+        FnSig {
+            params: vec![],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    for n in ["write_cr0", "write_cr3", "write_cr4", "invlpg"] {
+        sigs.insert(
+            n.into(),
+            FnSig {
+                params: vec![("v".into(), i64::MIN, i64::MAX)],
+                ret_min: 0,
+                ret_max: 0,
+            },
+        );
+    }
+    sigs.insert(
+        "rdmsr".into(),
+        FnSig {
+            params: vec![("m".into(), 0, u32::MAX as i64)],
+            ret_min: 0,
+            ret_max: u32::MAX as i64,
+        },
+    );
+    sigs.insert(
+        "wrmsr".into(),
+        FnSig {
+            params: vec![
+                ("m".into(), 0, u32::MAX as i64),
+                ("l".into(), i64::MIN, i64::MAX),
+                ("h".into(), i64::MIN, i64::MAX),
+            ],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    for n in ["lgdt", "lidt"] {
+        sigs.insert(
+            n.into(),
+            FnSig {
+                params: vec![("b".into(), 0, i64::MAX), ("l".into(), 1, 65535)],
+                ret_min: 0,
+                ret_max: 0,
+            },
+        );
+    }
+    sigs.insert(
+        "ltr".into(),
+        FnSig {
+            params: vec![("s".into(), 8, 65528)],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    for n in ["cpuid_eax", "cpuid_ebx", "cpuid_ecx", "cpuid_edx"] {
+        sigs.insert(
+            n.into(),
+            FnSig {
+                params: vec![("l".into(), 0, u32::MAX as i64)],
+                ret_min: 0,
+                ret_max: u32::MAX as i64,
+            },
+        );
+    }
+    sigs.insert(
+        "read_irq_frame".into(),
+        FnSig {
+            params: vec![],
+            ret_min: 0,
+            ret_max: u32::MAX as i64,
+        },
+    );
+    for n in ["mfence", "sfence", "lfence", "compiler_fence", "swapgs"] {
+        sigs.insert(
+            n.into(),
+            FnSig {
+                params: vec![],
+                ret_min: 0,
+                ret_max: 0,
+            },
+        );
+    }
+    sigs.insert(
+        "atomic_load".into(),
+        FnSig {
+            params: vec![("a".into(), 4, i64::MAX)],
+            ret_min: 0,
+            ret_max: u32::MAX as i64,
+        },
+    );
+    sigs.insert(
+        "atomic_store".into(),
+        FnSig {
+            params: vec![("a".into(), 4, i64::MAX), ("v".into(), i64::MIN, i64::MAX)],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    sigs.insert(
+        "atomic_cas".into(),
+        FnSig {
+            params: vec![
+                ("a".into(), 4, i64::MAX),
+                ("e".into(), i64::MIN, i64::MAX),
+                ("d".into(), i64::MIN, i64::MAX),
+            ],
+            ret_min: 0,
+            ret_max: 1,
+        },
+    );
+    sigs.insert(
+        "atomic_fetch_add".into(),
+        FnSig {
+            params: vec![("a".into(), 4, i64::MAX), ("d".into(), i64::MIN, i64::MAX)],
+            ret_min: 0,
+            ret_max: u32::MAX as i64,
+        },
+    );
+    sigs.insert(
+        "per_cpu_read32".into(),
+        FnSig {
+            params: vec![("o".into(), 0, 4092)],
+            ret_min: 0,
+            ret_max: u32::MAX as i64,
+        },
+    );
+    sigs.insert(
+        "per_cpu_write32".into(),
+        FnSig {
+            params: vec![("o".into(), 0, 4092), ("v".into(), i64::MIN, i64::MAX)],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    sigs.insert(
+        "mem_read16".into(),
+        FnSig {
+            params: vec![("a".into(), 0, i64::MAX)],
+            ret_min: 0,
+            ret_max: 65535,
+        },
+    );
+    sigs.insert(
+        "mem_write16".into(),
+        FnSig {
+            params: vec![("a".into(), 0, i64::MAX), ("v".into(), 0, 65535)],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    sigs.insert(
+        "phys_to_virt".into(),
+        FnSig {
+            params: vec![("p".into(), 0, i64::MAX)],
+            ret_min: i64::MIN,
+            ret_max: i64::MAX,
+        },
+    );
+    sigs.insert(
+        "virt_to_phys".into(),
+        FnSig {
+            params: vec![("v".into(), i64::MIN, i64::MAX)],
+            ret_min: 0,
+            ret_max: i64::MAX,
+        },
+    );
+    sigs.insert(
+        "dma_check_region".into(),
+        FnSig {
+            params: vec![("a".into(), 0, i64::MAX), ("l".into(), 1, 4096)],
+            ret_min: 1,
+            ret_max: 1,
+        },
+    );
+    sigs.insert(
+        "assert_aligned".into(),
+        FnSig {
+            params: vec![("a".into(), 0, i64::MAX), ("al".into(), 1, 1048576)],
+            ret_min: 1,
+            ret_max: 1,
+        },
+    );
+    sigs.insert(
+        "serial_init".into(),
+        FnSig {
+            params: vec![],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    sigs.insert(
+        "serial_write_byte".into(),
+        FnSig {
+            params: vec![("b".into(), 0, 255)],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    sigs.insert(
+        "serial_print".into(),
+        FnSig {
+            params: vec![("s".into(), 0, 0)],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    sigs.insert(
+        "pci_read32".into(),
+        FnSig {
+            params: vec![
+                ("b".into(), 0, 255),
+                ("s".into(), 0, 31),
+                ("f".into(), 0, 7),
+                ("o".into(), 0, 252),
+            ],
+            ret_min: 0,
+            ret_max: u32::MAX as i64,
+        },
+    );
+    sigs.insert(
+        "pci_write32".into(),
+        FnSig {
+            params: vec![
+                ("b".into(), 0, 255),
+                ("s".into(), 0, 31),
+                ("f".into(), 0, 7),
+                ("o".into(), 0, 252),
+                ("v".into(), i64::MIN, i64::MAX),
+            ],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
+    sigs.insert(
+        "kernel_panic".into(),
+        FnSig {
+            params: vec![("c".into(), i64::MIN, i64::MAX)],
+            ret_min: 0,
+            ret_max: 0,
+        },
+    );
     sigs.insert(
         "gfx_draw_gun".into(),
         FnSig {
@@ -2368,6 +2995,42 @@ static struct {}_Arena {} = {{ .len = 0 }};
         );
     }
     for func in &program.functions {
+        for attr in &func.attrs {
+            if let Some(rest) = attr.strip_prefix("align:") {
+                if let Some((lo_s, _)) = rest.split_once("..") {
+                    if let Ok(al) = lo_s.parse::<i128>() {
+                        if al <= 0 || (al & (al - 1)) != 0 {
+                            bag.push(
+                                Stage::Verifier,
+                                file,
+                                func.line,
+                                format!(
+                                    "Invalid #[align({})] on '{}': must be power of two!",
+                                    al, func.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(rest) = attr.strip_prefix("exception:") {
+                if let Some((lo_s, _)) = rest.split_once("..") {
+                    if let Ok(vec_num) = lo_s.parse::<i128>() {
+                        if !(0..=31).contains(&vec_num) {
+                            bag.push(
+                                Stage::Verifier,
+                                file,
+                                func.line,
+                                format!(
+                                    "Invalid CPU exception vector {} on '{}'!",
+                                    vec_num, func.name
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let mut env = global_consts.clone();
         let mut declared = global_consts.clone();
         declared.extend(struct_contracts.clone());
@@ -2445,11 +3108,23 @@ static struct {}_Arena {} = {{ .len = 0 }};
             } else {
                 "int32_t".to_string()
             };
-            let fn_attr = if func.attrs.iter().any(|a| a == "inline") {
-                "static inline __attribute__((always_inline)) "
-            } else {
-                ""
-            };
+            let mut fn_attr = String::new();
+            if func.attrs.iter().any(|a| a == "inline") {
+                fn_attr.push_str("static inline __attribute__((always_inline)) ");
+            }
+            if func.attrs.iter().any(|a| a == "naked") {
+                fn_attr.push_str("__attribute__((naked)) ");
+            }
+            for a in &func.attrs {
+                if let Some(sec) = a.strip_prefix("section:") {
+                    fn_attr.push_str(&format!("__attribute__((section(\"{}\"))) ", sec));
+                }
+                if let Some(al) = a.strip_prefix("align:") {
+                    if let Some((lo, _)) = al.split_once("..") {
+                        fn_attr.push_str(&format!("__attribute__((aligned({}))) ", lo));
+                    }
+                }
+            }
             c_out.push_str(&format!(
                 "{}{} {}({}) {{\n",
                 fn_attr, ret_c, func.name, params_str
@@ -2549,6 +3224,42 @@ static struct {}_Arena {} = {{ .len = 0 }};
         }
         c_out.push_str(&fn_body_c);
         c_out.push_str("}\n\n");
+    }
+    let mut excl_mmio: Vec<(i128, i128, String, usize)> = Vec::new();
+    let mut excl_port: Vec<(i128, i128, String, usize)> = Vec::new();
+    for f in &program.functions {
+        let is_ex_m = f.attrs.iter().any(|a| a == "exclusive_mmio");
+        let is_ex_p = f.attrs.iter().any(|a| a == "exclusive_port");
+        for a in &f.attrs {
+            if is_ex_m {
+                if let Some(r) = a.strip_prefix("mmio:") {
+                    if let Some((ls, hs)) = r.split_once("..") {
+                        if let (Ok(lo), Ok(hi)) = (ls.parse::<i128>(), hs.parse::<i128>()) {
+                            for (plo, phi, pfn, _) in &excl_mmio {
+                                if lo <= *phi && hi >= *plo {
+                                    bag.push(Stage::Verifier, file, f.line, format!("Exclusive MMIO conflict between '{}' and '{}' on [0x{:X}..0x{:X}]!", pfn, f.name, lo, hi));
+                                }
+                            }
+                            excl_mmio.push((lo, hi, f.name.clone(), f.line));
+                        }
+                    }
+                }
+            }
+            if is_ex_p {
+                if let Some(r) = a.strip_prefix("port:") {
+                    if let Some((ls, hs)) = r.split_once("..") {
+                        if let (Ok(lo), Ok(hi)) = (ls.parse::<i128>(), hs.parse::<i128>()) {
+                            for (plo, phi, pfn, _) in &excl_port {
+                                if lo <= *phi && hi >= *plo {
+                                    bag.push(Stage::Verifier, file, f.line, format!("Exclusive Port conflict between '{}' and '{}' on [0x{:X}..0x{:X}]!", pfn, f.name, lo, hi));
+                                }
+                            }
+                            excl_port.push((lo, hi, f.name.clone(), f.line));
+                        }
+                    }
+                }
+            }
+        }
     }
     check_stack_safety(program, is_kernel, file, bag);
     for f in &program.functions {

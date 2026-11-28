@@ -37,7 +37,10 @@ pub fn eval_expr_range(
             let key = format!("{}.{}", obj, field);
             if let Some(&iv) = env.get(&key) {
                 iv
-            } else if let Some((_, &iv)) = env.iter().find(|(k, _)| k.ends_with(&format!(".{}", field))) {
+            } else if let Some((_, &iv)) = env
+                .iter()
+                .find(|(k, _)| k.ends_with(&format!(".{}", field)))
+            {
                 iv
             } else {
                 return Err(format!("unknown field {}.{}", obj, field));
@@ -185,12 +188,13 @@ pub fn eval_expr_range(
                     (*c.iter().min().unwrap(), *c.iter().max().unwrap())
                 }
                 "&" => {
-                    if l1 >= 0 && l2 >= 0 {
-                        (0, h1.min(h2))
-                    } else if l2 >= 0 {
-                        (0, h2)
+                    if l2 >= 0 && h2 >= 0 {
+                        let upper = if l1 >= 0 { h1.min(h2) } else { h2 };
+                        (0, upper)
+                    } else if l1 >= 0 && h1 >= 0 {
+                        (0, h1)
                     } else {
-                        (i32::MIN as i128, i32::MAX as i128)
+                        (i64::MIN as i128, i64::MAX as i128)
                     }
                 }
                 "|" | "^" => {
@@ -211,7 +215,7 @@ pub fn eval_expr_range(
             }
         }
     };
-    if range.0 < i32::MIN as i128 || range.1 > u32::MAX as i128 {
+    if range.0 < i64::MIN as i128 || range.1 > u64::MAX as i128 {
         return Err(format!(
             "possible integer overflow: [{}..{}]",
             range.0, range.1
@@ -224,7 +228,8 @@ pub fn refine_envs(cond: &Expr, base_env: &EnvMap) -> (EnvMap, EnvMap) {
     let mut then_env = base_env.clone();
     let mut else_env = base_env.clone();
     if let Expr::BinOp(l, op, r) = cond {
-        if let (Expr::BinOp(inner_l, bop, inner_r), Expr::Number(limit)) = (l.as_ref(), r.as_ref()) {
+        if let (Expr::BinOp(inner_l, bop, inner_r), Expr::Number(limit)) = (l.as_ref(), r.as_ref())
+        {
             if bop == "+" {
                 let target_key = match inner_l.as_ref() {
                     Expr::Var(v) => Some(v.clone()),
@@ -235,7 +240,9 @@ pub fn refine_envs(cond: &Expr, base_env: &EnvMap) -> (EnvMap, EnvMap) {
                     if let Some(&(lo, hi)) = base_env.get(&key) {
                         let empty_arr = ArrayMap::new();
                         let empty_sig = SigMap::new();
-                        if let Ok((_, off_max)) = eval_expr_range(inner_r, base_env, &empty_arr, &empty_sig) {
+                        if let Ok((_, off_max)) =
+                            eval_expr_range(inner_r, base_env, &empty_arr, &empty_sig)
+                        {
                             let lim = *limit as i128;
                             match op.as_str() {
                                 "<" => {

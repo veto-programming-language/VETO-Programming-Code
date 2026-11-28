@@ -81,7 +81,17 @@ impl Parser {
         while *self.peek() == TokenKind::Hash {
             self.advance();
             self.expect(TokenKind::LBracket, "expected '[' after '#'", bag);
-            if let TokenKind::Ident(a) = self.advance() {
+            let tok = self.advance();
+            if tok == TokenKind::Naked {
+                attrs.push("naked".into());
+                self.expect(
+                    TokenKind::RBracket,
+                    "expected ']' after attribute name",
+                    bag,
+                );
+                continue;
+            }
+            if let TokenKind::Ident(a) = tok {
                 if *self.peek() == TokenKind::LParen {
                     self.advance();
                     if matches!(a.as_str(), "requires" | "ensures") {
@@ -102,6 +112,17 @@ impl Parser {
                             "expected ']' after attribute name",
                             bag,
                         );
+                        continue;
+                    }
+                    if let TokenKind::StrLit(sval) = self.peek().clone() {
+                        self.advance();
+                        self.expect(
+                            TokenKind::RParen,
+                            "expected ')' after string attribute",
+                            bag,
+                        );
+                        attrs.push(format!("{}:{}", a, sval));
+                        self.expect(TokenKind::RBracket, "expected ']' after attribute", bag);
                         continue;
                     }
                     let lo = self.parse_signed().unwrap_or(0);
@@ -327,7 +348,11 @@ impl Parser {
                         prog.consts.push(c);
                     }
                 }
-                TokenKind::Naked | TokenKind::Comptime => {
+                TokenKind::Naked => {
+                    self.advance();
+                    pending_attrs.push("naked".into());
+                }
+                TokenKind::Comptime => {
                     self.advance();
                 }
                 TokenKind::Trait => {

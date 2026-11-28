@@ -7,7 +7,7 @@ use vetoc::compiler::{
 };
 
 fn print_help() {
-    println!("vetoc 3.0.0 — Zero-Unsafe Systems Language & Static Range Verifier");
+    println!("vetoc 0.5.0 — Zero-Unsafe Systems Language & Static Range Verifier");
     println!();
     println!("USAGE:");
     println!("  vetoc <input.vt | Veto.toml> [OPTIONS]");
@@ -43,6 +43,7 @@ fn main() {
     let mut is_kernel = false;
     let mut native_asm = false;
     let mut emit_c = false;
+    let mut emit_proof_map = false;
     let mut run_tests = false;
     let mut arch = "x86".to_string();
 
@@ -58,6 +59,7 @@ fn main() {
             "--kernel" => is_kernel = true,
             "--native-asm" => native_asm = true,
             "--emit-c" => emit_c = true,
+            "--emit-proof-map" => emit_proof_map = true,
             "--test" => run_tests = true,
             "--arch" => {
                 if i + 1 < args.len() {
@@ -152,6 +154,22 @@ fn main() {
         }
     }
 
+    if emit_proof_map {
+        match vetoc::compiler::generate_proof_map(&source, &input_path, base_dir, is_kernel) {
+            Ok(json) => {
+                let out_p = output_path.unwrap_or_else(|| "proof_map.json".into());
+                fs::write(&out_p, &json).expect("failed");
+                println!("{}", json);
+                return;
+            }
+            Err(errs) => {
+                for e in errs {
+                    eprintln!("{}", e);
+                }
+                process::exit(1);
+            }
+        }
+    }
     if native_asm {
         match compile_to_asm_arch(&source, &input_path, base_dir, is_kernel, &arch) {
             Ok(asm) => {

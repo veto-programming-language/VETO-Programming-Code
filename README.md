@@ -1,6 +1,6 @@
 # VETO (v0.5.0)
 
-veto is experimental mess with very strict compiler
+Veto is experimental mess with very strict compiler.
 
 IT IS IN VERY EARLY ALPHA
 

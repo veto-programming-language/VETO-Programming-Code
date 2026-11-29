@@ -1393,3 +1393,37 @@ fn s6_neg_08_kernel_panic_inside_pure_fn_blocked() {
         Stage::Verifier,
     );
 }
+
+#[test]
+fn s6_neg_09_partial_branch_paging_setup_blocked() {
+    assert_err_stage(
+        r#"fn boot(cond: i32) -> i32 {
+            if cond == 1 {
+                lgdt(0x1000, 0x1F);
+                write_cr3(0x1000);
+            } else {
+                let x: i32 = 1;
+            }
+            write_cr0(0x80000001);
+            return 0;
+        }
+        fn main() -> i32 { return boot(1); }"#,
+        Stage::Verifier,
+    );
+}
+
+#[test]
+fn s6_neg_10_if_without_else_paging_setup_blocked() {
+    assert_err_stage(
+        r#"fn boot(cond: i32) -> i32 {
+            if cond == 1 {
+                lgdt(0x1000, 0x1F);
+                write_cr3(0x1000);
+            }
+            write_cr0(0x80000001);
+            return 0;
+        }
+        fn main() -> i32 { return boot(1); }"#,
+        Stage::Verifier,
+    );
+}

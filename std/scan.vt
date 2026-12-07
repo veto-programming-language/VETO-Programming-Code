@@ -1,0 +1,26 @@
+#[pure]
+#[no_panic]
+pub fn simd_match_8bytes(addr: i64<4096..65536>, pattern: i64) -> i32<0..65535> {
+    let chunk: i64 = simd_load128(addr);
+    let eq: i64 = simd_cmpeq8(chunk, pattern);
+    return simd_movemask(eq);
+}
+
+#[terminates]
+#[max_cycles(256)]
+pub fn fnv1a_hash_buf(buf: &[u8; 64], len: i32<0..64>) -> i32 {
+    let mut hash: i64 = 2166136261;
+    let mut i: i32<0..65> = 0;
+    while i < len {
+        let b: u8 = buf[i];
+        hash = (hash ^ b) * 16777619;
+        i += 1;
+    }
+    return hash;
+}
+
+#[pure]
+#[no_panic]
+pub fn is_high_entropy_packed(entropy_x100: u16<0..800>) -> bool {
+    return entropy_x100 >= 720;
+}

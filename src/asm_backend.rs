@@ -564,7 +564,7 @@ fn emit_stmts(ctx: &mut AsmCtx, stmts: &[Stmt], program: &Program) {
                     ctx.emit(&format!("jmp {}", cnt));
                 }
             }
-            Stmt::Prove { .. } => {}
+            Stmt::Prove { .. } | Stmt::FieldIndexAssign { .. } => {}
             Stmt::InlineAsm { template, .. } => {
                 ctx.emit(template);
             }
@@ -1145,7 +1145,7 @@ fn emit_expr(ctx: &mut AsmCtx, expr: &Expr, program: &Program) {
                 _ => {}
             }
         }
-        Expr::StructInit(..) => ctx.emit("movl $0, %eax"),
+        Expr::StructInit(..) | Expr::FieldIndex(..) | Expr::ArrayLit(..) => ctx.emit("movl $0, %eax"),
     }
 }
 

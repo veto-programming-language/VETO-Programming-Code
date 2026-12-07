@@ -1,0 +1,28 @@
+enum FwAction { Drop = 0, Allow = 1, LogAlert = 2 }
+
+#[pure]
+#[no_panic]
+pub fn ipv4_in_cidr(ip: i32, net: i32, prefix: u8<2..30>) -> bool {
+    let shift: u8<2..30> = 32 - prefix;
+    let mask: i32 = -1 << shift;
+    return (ip & mask) == (net & mask);
+}
+
+#[pure]
+#[no_panic]
+pub fn classify_tcp_scan(flags: u8) -> FwAction {
+    let f: u8<0..255> = flags & 0x3F;
+    if f == 0 {
+        return FwAction::Drop;
+    }
+    if f == 0x29 {
+        return FwAction::LogAlert;
+    }
+    return FwAction::Allow;
+}
+
+#[pure]
+#[no_panic]
+pub fn is_privileged_port(port: u16) -> bool {
+    return port < 1024;
+}

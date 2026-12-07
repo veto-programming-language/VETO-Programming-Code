@@ -67,6 +67,20 @@ pub fn eval_expr_range(
             .get(v)
             .copied()
             .ok_or_else(|| format!("variable {} has no range bounds", v))?,
+        Expr::ArrayLit(_) => (0, 0),
+        Expr::FieldIndex(obj, field, idx_expr) => {
+            let key = format!("{}.{}", obj, field);
+            if let Some(info) = arrays.get(&key) {
+                let (imin, imax) = eval_expr_range(idx_expr, env, arrays, sigs)?;
+                if imin < 0 || imax >= info.len as i128 {
+                    return Err(format!("out of bounds access on {}[0..{}]: [{}..{}]", key, info.len - 1, imin, imax));
+                }
+                (info.elem_min, info.elem_max)
+            } else {
+                let _ = eval_expr_range(idx_expr, env, arrays, sigs)?;
+                (i32::MIN as i128, i32::MAX as i128)
+            }
+        }
         Expr::Index(arr_name, idx_expr) => {
             let info = arrays
                 .get(arr_name)
@@ -280,7 +294,9 @@ pub fn refine_envs(cond: &Expr, base_env: &EnvMap) -> (EnvMap, EnvMap) {
                 match op.as_str() {
                     "<" => {
                         then_env.insert(v1.clone(), (lo1, hi1.min(hi2 - 1)));
-                        then_env.insert(v2.clone(), (lo2.max(lo1 + 1), hi2));
+                        then_env.insert(v2.clone(), (lo2.max(lo1 + 1), hi2)); else_env.insert(v1.clone(), (lo1.max(lo2), hi1));
+                        else_env.insert(v1.clone(), (lo1.max(lo2), hi1));
+                        else_env.insert(v2.clone(), (lo2, hi2.min(hi1)));
                     }
                     "<=" => {
                         then_env.insert(v1.clone(), (lo1, hi1.min(hi2)));

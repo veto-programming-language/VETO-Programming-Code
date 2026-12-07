@@ -19,6 +19,8 @@ pub enum Expr {
     Field(String, String),
     StructInit(String, FieldInitList),
     Index(String, Box<Expr>),
+    FieldIndex(String, String, Box<Expr>),
+    ArrayLit(ExprList),
     Call(String, ExprList),
     MethodCall(String, String, ExprList),
     UnaryNot(Box<Expr>),
@@ -72,6 +74,13 @@ pub enum Stmt {
     IndexAssign {
         line: usize,
         name: String,
+        index: Expr,
+        value: Expr,
+    },
+    FieldIndexAssign {
+        line: usize,
+        obj: String,
+        field: String,
         index: Expr,
         value: Expr,
     },
@@ -137,6 +146,7 @@ pub struct EnumDef {
 #[derive(Debug, Clone)]
 pub struct FieldDef {
     pub name: String,
+    pub array_len: Option<usize>,
     pub bit_width: Option<u8>,
     pub min_val: i64,
     pub max_val: i64,

@@ -1,0 +1,31 @@
+struct BitSet32 { bits: u32 }
+impl BitSet32 {
+    pub fn add(&mut self, idx: u8<0..30>) -> () { self.bits = (self.bits | (1 << idx)) & 0x7FFFFFFF; return; }
+    pub fn has(&self, idx: u8<0..30>) -> bool { return (self.bits & (1 << idx)) != 0; }
+    #[terminates]
+    #[max_cycles(32)]
+    pub fn len(&self) -> i32<0..32> {
+        let mut c: i32<0..64> = 0;
+        for i in 0..31 {
+            if (self.bits & (1 << i)) != 0 && c < 32 { c += 1; }
+        }
+        if c > 32 { return 32; }
+        return c;
+    }
+}
+struct Stack16 { data: [i32; 16], top: i32<0..16> }
+impl Stack16 {
+    pub fn push(&mut self, val: i32) -> i32<0..1> {
+        if self.top >= 16 { return 0; }
+        let idx: i32<0..15> = self.top;
+        self.data[idx] = val;
+        self.top = self.top + 1;
+        return 1;
+    }
+    pub fn pop(&mut self) -> i32 {
+        if self.top <= 0 { return 0; }
+        let idx: i32<0..15> = self.top - 1;
+        self.top = idx;
+        return self.data[idx];
+    }
+}

@@ -4,6 +4,52 @@ pub fn optimize_program(prog: &mut Program) {
     for func in &mut prog.functions {
         func.body = opt_stmts(&func.body);
     }
+    let has_main = prog.functions.iter().any(|f| f.name == "main");
+    if has_main {
+        let mut reachable = std::collections::HashSet::new();
+        let mut queue = vec!["main".to_string()];
+        for f in &prog.functions {
+            if f.attrs.iter().any(|a| a == "interrupt" || a == "test" || a == "bench" || a == "pub" || a == "naked" || a.starts_with("exception:")) {
+                queue.push(f.name.clone());
+            }
+        }
+        fn collect_fn_calls(stmts: &[Stmt], out: &mut Vec<String>) {
+            fn walk(e: &Expr, out: &mut Vec<String>) {
+                match e {
+                    Expr::Call(n, args) => { out.push(n.clone()); for a in args { walk(a, out); } }
+                    Expr::MethodCall(_, m, args) => { out.push(format!("__{}", m)); for a in args { walk(a, out); } }
+                    Expr::BinOp(l, _, r) => { walk(l, out); walk(r, out); }
+                    Expr::UnaryNot(i) => walk(i, out),
+                    _ => {}
+                }
+            }
+            for s in stmts {
+                match s {
+                    Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::FieldAssign { value, .. } | Stmt::IndexAssign { value, .. } | Stmt::ExprStmt { expr: value, .. } | Stmt::Return { expr: value, .. } => walk(value, out),
+                    Stmt::If { cond, then_body, else_body, .. } => { walk(cond, out); collect_fn_calls(then_body, out); collect_fn_calls(else_body, out); }
+                    Stmt::While { cond, body, .. } => { walk(cond, out); collect_fn_calls(body, out); }
+                    Stmt::For { body, .. } | Stmt::Loop { body, .. } => collect_fn_calls(body, out),
+                    Stmt::Match { expr, arms, .. } => { walk(expr, out); for a in arms { collect_fn_calls(&a.body, out); } }
+                    _ => {}
+                }
+            }
+        }
+        while let Some(curr) = queue.pop() {
+            if !reachable.insert(curr.clone()) { continue; }
+            if let Some(f) = prog.functions.iter().find(|x| x.name == curr) {
+                let mut calls = Vec::new();
+                collect_fn_calls(&f.body, &mut calls);
+                for c in calls {
+                    if c.starts_with("__") {
+                        for mf in &prog.functions { if mf.name.ends_with(&c) { queue.push(mf.name.clone()); } }
+                    } else {
+                        queue.push(c);
+                    }
+                }
+            }
+        }
+        prog.functions.retain(|f| reachable.contains(&f.name));
+    }
 }
 
 fn opt_stmts(stmts: &[Stmt]) -> StmtList {
@@ -159,6 +205,7 @@ fn opt_stmts(stmts: &[Stmt]) -> StmtList {
                 out.push(Stmt::Continue { line: *line });
                 break;
             }
+            Stmt::FieldIndexAssign { line, obj, field, index, value } => out.push(Stmt::FieldIndexAssign { line: *line, obj: obj.clone(), field: field.clone(), index: opt_expr(index), value: opt_expr(value) }),
             Stmt::Prove { line, cond } => out.push(Stmt::Prove {
                 line: *line,
                 cond: cond.clone(),

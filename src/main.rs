@@ -3,7 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{self, Command};
 use vetoc::compiler::{
-    compile_project_manifest, compile_source, compile_test_runner, compile_to_asm_arch,
+    compile_bench_runner, compile_project_manifest, compile_source, compile_test_runner, compile_to_asm_arch,
 };
 
 fn print_help() {
@@ -44,7 +44,7 @@ fn main() {
     let mut native_asm = false;
     let mut emit_c = false;
     let mut emit_proof_map = false;
-    let mut run_tests = false;
+    let mut run_tests = false; let mut run_bench = false;
     let mut arch = "x86".to_string();
 
     let mut i = 0;
@@ -60,7 +60,7 @@ fn main() {
             "--native-asm" => native_asm = true,
             "--emit-c" => emit_c = true,
             "--emit-proof-map" => emit_proof_map = true,
-            "--test" => run_tests = true,
+            "--test" => run_tests = true, "--bench" => run_bench = true,
             "--arch" => {
                 if i + 1 < args.len() {
                     arch = args[i + 1].clone();
@@ -120,7 +120,7 @@ fn main() {
         }
     }
 
-    if run_tests {
+    if run_bench { if let Ok((c, n)) = compile_bench_runner(&source, &input_path, base_dir) { let tc = env::temp_dir().join("vb.c"); let tb = env::temp_dir().join("vb"); fs::write(&tc, c).unwrap(); Command::new(find_c_compiler()).arg(&tc).arg("-O2").arg("-o").arg(&tb).status().unwrap(); println!("[vetoc] {} benchmarks", n); Command::new(&tb).status().unwrap(); return; } } if run_bench { if let Ok((c, n)) = compile_bench_runner(&source, &input_path, base_dir) { let tc = env::temp_dir().join("vb.c"); let tb = env::temp_dir().join("vb"); fs::write(&tc, c).unwrap(); Command::new(find_c_compiler()).arg(&tc).arg("-O2").arg("-o").arg(&tb).status().unwrap(); println!("[vetoc] {} benchmarks", n); Command::new(&tb).status().unwrap(); return; } } if run_tests {
         match compile_test_runner(&source, &input_path, base_dir) {
             Ok((c_code, count)) => {
                 let tmp_c = env::temp_dir().join("veto_test_runner.c");

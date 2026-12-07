@@ -1,0 +1,27 @@
+struct RingCursor {
+    head: i32<0..4095>,
+    tail: i32<0..4095>,
+}
+
+impl RingCursor {
+    pub fn next_head(&self) -> i32<0..4095> {
+        return (self.head + 1) & 4095;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.head == self.tail;
+    }
+}
+
+#[pure]
+#[no_panic]
+pub fn is_page_aligned_4k(addr: i64<0..1099511627776>) -> bool {
+    let rem: i64<0..4095> = addr & 4095;
+    return rem == 0;
+}
+
+#[pure]
+#[no_panic]
+pub fn page_index_4k(addr: i64<0..1099511627776>) -> i64<0..268435456> {
+    return addr >> 12;
+}

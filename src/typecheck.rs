@@ -110,7 +110,7 @@ pub fn check_program(prog: &Program, file: &str, bag: &mut ErrorBag) {
                     format!("duplicate field '{}.{}'", st.name, f.name),
                 );
             }
-            fields.insert(f.name.clone(), VetoType::Int);
+            fields.insert(f.name.clone(), if let Some(alen) = f.array_len { VetoType::Array(alen) } else { VetoType::Int });
         }
         structs.insert(st.name.clone(), fields);
     }
@@ -232,6 +232,11 @@ pub fn check_program(prog: &Program, file: &str, bag: &mut ErrorBag) {
         ("pci_read32", 4),
         ("pci_write32", 5),
         ("kernel_panic", 1),
+        ("simd_load128", 1),
+        ("simd_cmpeq8", 2),
+        ("simd_movemask", 1),
+        ("simd_xor128", 2),
+        ("ct_memcmp", 3),
     ] {
         fn_sigs.insert(
             name.into(),
@@ -429,6 +434,17 @@ fn check_stmts(
                         *line,
                         format!("undeclared struct '{}'", obj),
                     ),
+                }
+            }
+            Stmt::FieldIndexAssign { line, obj, field, index, value } => {
+                let _ = infer_expr(index, file, *line, scopes, structs, fn_sigs, bag);
+                let _ = infer_expr(value, file, *line, scopes, structs, fn_sigs, bag);
+                if let Some(VetoType::Struct(st_name)) = scopes.lookup(obj) {
+                    if let Some(fields) = structs.get(st_name) {
+                        if !matches!(fields.get(field), Some(VetoType::Array(_))) {
+                            bag.push(Stage::TypeCheck, file, *line, format!("field '{}.{}' is not an array", obj, field));
+                        }
+                    }
                 }
             }
             Stmt::IndexAssign {
@@ -764,13 +780,10 @@ fn infer_expr(
                             line,
                             format!("struct '{}' has no field '{}'", st_name, fname),
                         );
-                    } else if fty != VetoType::Int {
-                        bag.push(
-                            Stage::TypeCheck,
-                            file,
-                            line,
-                            format!("field '{}.{}' requires an integer", st_name, fname),
-                        );
+                    } else if let Some(exp) = fields.get(fname) {
+                        if fty != *exp && !matches!((&fty, exp), (VetoType::Array(_), VetoType::Array(_))) {
+                            bag.push(Stage::TypeCheck, file, line, format!("field '{}.{}' type mismatch", st_name, fname));
+                        }
                     }
                 }
                 if inits.len() != fields.len() {
@@ -796,6 +809,21 @@ fn infer_expr(
                 );
                 VetoType::Int
             }
+        }
+        Expr::ArrayLit(els) => {
+            for e in els { let _ = infer_expr(e, file, line, scopes, structs, fn_sigs, bag); }
+            VetoType::Array(els.len())
+        }
+        Expr::FieldIndex(obj, field, idx) => {
+            let _ = infer_expr(idx, file, line, scopes, structs, fn_sigs, bag);
+            if let Some(VetoType::Struct(st_name)) = scopes.lookup(obj) {
+                if let Some(fields) = structs.get(st_name) {
+                    if !matches!(fields.get(field), Some(VetoType::Array(_))) {
+                        bag.push(Stage::TypeCheck, file, line, format!("field '{}.{}' is not an array", obj, field));
+                    }
+                }
+            }
+            VetoType::Int
         }
         Expr::Index(arr, idx) => {
             let it = infer_expr(idx, file, line, scopes, structs, fn_sigs, bag);

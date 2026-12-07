@@ -1,0 +1,12 @@
+struct XorShift32 { state: i64 }
+impl XorShift32 {
+    pub fn next(&mut self) -> i64 {
+        let mut x: i64 = self.state;
+        if x == 0 { x = 246353424; }
+        x = x ^ (x << 13);
+        x = x ^ (x >> 17);
+        x = x ^ (x << 5);
+        self.state = x;
+        return x;
+    }
+}

@@ -77,7 +77,7 @@ fn lex(s: &str) -> Result<Vec<String>, String> {
                 out.push(c.to_string());
                 i += 1;
             }
-        } else if "+-*()".contains(c) {
+        } else if "+-*/%&|^()".contains(c) {
             out.push(c.to_string());
             i += 1;
         } else {
@@ -117,10 +117,11 @@ impl P {
     }
     fn term(&mut self) -> Result<Expr, String> {
         let mut l = self.atom()?;
-        while self.peek() == Some("*") {
+        while let Some(op) = self.peek() {
+            let c = match op { "*" => '*', "/" => '/', "%" => '%', "&" => '&', "|" => '|', "^" => '^', _ => break };
             self.i += 1;
             let r = self.atom()?;
-            l = Expr::Bin(Box::new(l), '*', Box::new(r));
+            l = Expr::Bin(Box::new(l), c, Box::new(r));
         }
         Ok(l)
     }
@@ -185,6 +186,28 @@ fn eval(e: &Expr, env: &HashMap<String, Range>, steps: &mut Vec<String>) -> Resu
             let r = match op {
                 '+' => (l1.saturating_add(l2), h1.saturating_add(h2)),
                 '-' => (l1.saturating_sub(h2), h1.saturating_sub(l2)),
+                '/' => {
+                    if l2 <= 0 && h2 >= 0 { return Err("possible division by zero".into()); }
+                    let c = [l1 / l2, l1 / h2, h1 / l2, h1 / h2];
+                    (*c.iter().min().unwrap(), *c.iter().max().unwrap())
+                }
+                '%' => {
+                    if l2 <= 0 && h2 >= 0 { return Err("modulo by zero".into()); }
+                    let m = l2.abs().max(h2.abs()) - 1;
+                    if l1 >= 0 { (0, m) } else { (-m, m) }
+                }
+                '&' => {
+                    if l2 >= 0 && h2 >= 0 { (0, if l1 >= 0 { h1.min(h2) } else { h2 }) }
+                    else if l1 >= 0 && h1 >= 0 { (0, h1) }
+                    else { (i64::MIN as i128, i64::MAX as i128) }
+                }
+                '|' | '^' => {
+                    if l1 >= 0 && l2 >= 0 {
+                        let m = h1.max(h2);
+                        let hi = if m == 0 { 0 } else { (1i128 << (128 - m.leading_zeros())) - 1 };
+                        (0, hi)
+                    } else { (l1.min(l2), h1.max(h2).saturating_mul(2)) }
+                }
                 _ => {
                     let c = [
                         l1.saturating_mul(l2),

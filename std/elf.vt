@@ -1,0 +1,32 @@
+#[pure]
+#[no_panic]
+pub fn is_elf_magic(magic: u32) -> bool {
+    return magic == 0x464C457F;
+}
+
+#[pure]
+#[no_panic]
+pub fn is_supported_elf_arch(e_machine: u16) -> bool {
+    if e_machine == 62 || e_machine == 183 {
+        return true;
+    }
+    return false;
+}
+
+#[pure]
+#[no_panic]
+pub fn is_rwx_elf_segment(p_flags: u32) -> bool {
+    let w_x: u32<0..7> = p_flags & 3;
+    return w_x == 3;
+}
+
+#[pure]
+#[no_panic]
+#[pre("file_size >= 64")]
+pub fn validate_phdr_table(e_phoff: i32<0..1048576>, e_phnum: u16<1..128>, file_size: i32<64..16777216>) -> i32<0..1> {
+    let total_ph_bytes: i32<56..7168> = e_phnum * 56;
+    if e_phoff + total_ph_bytes > file_size {
+        return 0;
+    }
+    return 1;
+}

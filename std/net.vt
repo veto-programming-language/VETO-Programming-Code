@@ -1,0 +1,47 @@
+bitstruct Ipv4VerIhl: u8 {
+    ihl: u4,
+    version: u4,
+}
+
+bitstruct TcpFlags: u8 {
+    fin: u1,
+    syn: u1,
+    rst: u1,
+    psh: u1,
+    ack: u1,
+    urg: u1,
+    ece: u1,
+    cwr: u1,
+}
+
+#[pure]
+#[no_panic]
+#[pre("ihl >= 5")]
+#[post("result >= 20")]
+pub fn ipv4_header_len(ihl: u8<5..15>) -> u8<20..60> {
+    return ihl * 4;
+}
+
+#[pure]
+#[no_panic]
+#[pre("total_len >= hdr_len")]
+pub fn ipv4_payload_len(total_len: u16<20..65535>, hdr_len: u8<20..60>) -> u16<0..65515> {
+    if total_len < 60 { return 0; }
+    return total_len - hdr_len;
+}
+
+#[pure]
+#[no_panic]
+pub fn is_syn_flood_candidate(flags: u8, window: u16) -> bool {
+    let syn_only: u8<0..255> = flags & 0x3F;
+    if syn_only == 2 && window == 0 {
+        return true;
+    }
+    return false;
+}
+
+#[pure]
+#[no_panic]
+pub fn verify_mac_tag(tag_a: i64<4096..65536>, tag_b: i64<4096..65536>) -> i32<0..1> {
+    return ct_memcmp(tag_a, tag_b, 16);
+}

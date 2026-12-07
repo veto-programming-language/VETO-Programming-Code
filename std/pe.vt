@@ -1,0 +1,42 @@
+bitstruct SectionChars: u32 {
+    pad0: u5,
+    code: u1,
+    init_data: u1,
+    uninit_data: u1,
+    pad1: u21,
+    mem_execute: u1,
+    mem_read: u1,
+    mem_write: u1,
+}
+
+#[pure]
+#[no_panic]
+pub fn is_mz_magic(magic: u16) -> bool {
+    return magic == 0x5A4D;
+}
+
+#[pure]
+#[no_panic]
+pub fn is_pe_magic(sig: u32) -> bool {
+    return sig == 0x00004550;
+}
+
+#[pure]
+#[no_panic]
+#[pre("file_size >= 64")]
+pub fn validate_pe_offset(e_lfanew: i32<0..1048576>, file_size: i32<64..16777216>) -> i32<0..1> {
+    if e_lfanew < 64 { return 0; }
+    if e_lfanew + 248 > file_size { return 0; }
+    return 1;
+}
+
+#[pure]
+#[no_panic]
+pub fn is_rwx_packed_section(raw_chars: u32) -> bool {
+    let exec_bit: u32<0..536870912> = raw_chars & 0x20000000;
+    let write_bit: u32<0..2147483648> = raw_chars & 0x80000000;
+    if exec_bit != 0 && write_bit != 0 {
+        return true;
+    }
+    return false;
+}

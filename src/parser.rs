@@ -155,6 +155,7 @@ impl Parser {
                 pending_attrs.extend(self.parse_attrs(bag));
                 continue;
             }
+            if *self.peek() == TokenKind::Pub { self.advance(); pending_attrs.push("pub".into()); }
             match self.peek() {
                 TokenKind::Mod => {
                     pending_attrs.clear();
@@ -519,6 +520,7 @@ impl Parser {
             }
             fields.push(FieldDef {
                 name: fname,
+                array_len: None,
                 bit_width: Some(bits),
                 min_val,
                 max_val,
@@ -583,9 +585,22 @@ impl Parser {
                 }
             };
             self.expect(TokenKind::Colon, "expected ':' after field name", bag);
-            let ftype = match self.advance() {
-                TokenKind::Ident(t) => t,
-                _ => "i32".into(),
+            let ftype = if *self.peek() == TokenKind::LBracket {
+                self.advance();
+                let el = match self.advance() { TokenKind::Ident(t) => t, _ => "i32".into() };
+                let (mut mn, mut mx) = self.parse_range();
+                if mn == i64::MIN && mx == i64::MAX {
+                    if let Some((dmin, dmax)) = Self::default_type_bounds(&el) { mn = dmin; mx = dmax; }
+                }
+                if *self.peek() == TokenKind::Semicolon { self.advance(); }
+                let len = match self.advance() { TokenKind::Number(n) if n > 0 => n as usize, _ => 1 };
+                self.expect(TokenKind::RBracket, "expected ']' in struct array field", bag);
+                let array_len = Some(len);
+                fields.push(FieldDef { name: fname, array_len, bit_width: None, min_val: mn, max_val: mx });
+                if *self.peek() == TokenKind::Comma { self.advance(); }
+                continue;
+            } else {
+                match self.advance() { TokenKind::Ident(t) => t, _ => "i32".into() }
             };
             let (mut min_val, mut max_val) = self.parse_range();
             if min_val == i64::MIN && max_val == i64::MAX {
@@ -596,6 +611,7 @@ impl Parser {
             }
             fields.push(FieldDef {
                 name: fname,
+                array_len: None,
                 bit_width: None,
                 min_val,
                 max_val,
@@ -883,7 +899,7 @@ impl Parser {
             };
             self.expect(TokenKind::Colon, "expected ':' after parameter name", bag);
             let mut is_mut_ref = false;
-            let mut array_len = None;
+            let array_len = None;
             if *self.peek() == TokenKind::Amp {
                 self.advance();
                 is_mut_ref = true;
@@ -917,7 +933,7 @@ impl Parser {
                     0
                 };
                 self.expect(TokenKind::RBracket, "expected ']' in array type", bag);
-                array_len = Some(len);
+                let array_len = Some(len);
                 params.push(Param {
                     name: param_name,
                     type_name: el_t,
@@ -997,6 +1013,14 @@ impl Parser {
         while *self.peek() != TokenKind::RBrace && *self.peek() != TokenKind::EOF {
             let ln = self.line();
             match self.peek() {
+                TokenKind::Hash => {
+                    let loop_attrs = self.parse_attrs(bag);
+                    for a in loop_attrs {
+                        if let Some(cond) = a.strip_prefix("invariant:") {
+                            body.push(Stmt::Prove { line: ln, cond: cond.to_string() });
+                        }
+                    }
+                }
                 TokenKind::Let => {
                     if let Some(st) = self.parse_let(bag) {
                         body.push(st);
@@ -1115,6 +1139,16 @@ impl Parser {
                         TokenKind::Ident(f) => f,
                         _ => "_err".into(),
                     };
+                    if *self.peek() == TokenKind::LBracket {
+                        self.advance();
+                        let idx = self.parse_expr(bag);
+                        self.expect(TokenKind::RBracket, "expected ']' in field index", bag);
+                        self.expect(TokenKind::Assign, "expected '=' in field index assign", bag);
+                        let rhs = self.parse_logic_or(bag);
+                        if *self.peek() == TokenKind::Semicolon { self.advance(); }
+                        body.push(Stmt::FieldIndexAssign { line: ln, obj, field, index: idx, value: rhs });
+                        continue;
+                    }
                     if *self.peek() == TokenKind::LParen {
                         self.advance();
                         let mut args = Vec::new();
@@ -1678,6 +1712,25 @@ impl Parser {
     fn parse_atom(&mut self, bag: &mut ErrorBag) -> Expr {
         let ln = self.line();
         match self.advance() {
+            TokenKind::LBracket => {
+                let mut els = Vec::new();
+                if *self.peek() != TokenKind::RBracket {
+                    let first = self.parse_logic_or(bag);
+                    if *self.peek() == TokenKind::Semicolon {
+                        self.advance();
+                        let cnt = match self.advance() { TokenKind::Number(n) if n > 0 => n as usize, _ => 1 };
+                        for _ in 0..cnt { els.push(first.clone()); }
+                    } else {
+                        els.push(first);
+                        while *self.peek() != TokenKind::RBracket && *self.peek() != TokenKind::EOF {
+                            if *self.peek() == TokenKind::Comma { self.advance(); continue; }
+                            els.push(self.parse_logic_or(bag));
+                        }
+                    }
+                }
+                self.expect(TokenKind::RBracket, "expected ']' in array literal", bag);
+                Expr::ArrayLit(els)
+            }
             TokenKind::Number(n) => Expr::Number(n),
             TokenKind::StrLit(s) => Expr::Str(s),
             TokenKind::Comptime => self.parse_expr(bag),
@@ -1687,6 +1740,15 @@ impl Parser {
                     self.advance();
                 }
                 self.parse_atom(bag)
+            }
+            TokenKind::Ident(name) if name == "include_bytes" && *self.peek() == TokenKind::Bang => {
+                self.advance();
+                self.expect(TokenKind::LParen, "expected '(' after include_bytes!", bag);
+                let rel = match self.advance() { TokenKind::StrLit(s) => s, _ => "".into() };
+                self.expect(TokenKind::RParen, "expected ')' after include_bytes!", bag);
+                let full = Path::new(&self.base_dir).join(&rel);
+                let bytes = fs::read(&full).unwrap_or_default();
+                Expr::Str(bytes.iter().map(|b| format!("\\x{:02x}", b)).collect::<String>())
             }
             TokenKind::Ident(name) => {
                 if *self.peek() == TokenKind::ColonColon {
@@ -1756,7 +1818,12 @@ impl Parser {
                             "_err".into()
                         }
                     };
-                    if *self.peek() == TokenKind::LParen {
+                    if *self.peek() == TokenKind::LBracket {
+                        self.advance();
+                        let idx = self.parse_expr(bag);
+                        self.expect(TokenKind::RBracket, "expected ']' in field index", bag);
+                        Expr::FieldIndex(name, field, Box::new(idx))
+                    } else if *self.peek() == TokenKind::LParen {
                         self.advance();
                         let mut args = Vec::new();
                         while *self.peek() != TokenKind::RParen && *self.peek() != TokenKind::EOF {
@@ -1851,6 +1918,7 @@ pub fn token_to_source(token: &TokenKind) -> String {
         TokenKind::BoolLit(b) => b.to_string(),
         TokenKind::Unknown(c) => c.to_string(),
         TokenKind::Fn => "fn".into(),
+        TokenKind::Pub => "pub".into(),
         TokenKind::Enum => "enum".into(),
         TokenKind::Struct => "struct".into(),
         TokenKind::BitStruct => "bitstruct".into(),

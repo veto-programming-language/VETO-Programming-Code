@@ -19,6 +19,11 @@ pub fn compile_source(
     if !bag.is_empty() {
         return Err(bag.errors);
     }
+    ast.functions.retain(|f| {
+        !f.attrs.iter().any(|a| {
+            (a == "cfg:kernel" && !is_kernel) || (a == "cfg:user" && is_kernel)
+        })
+    });
 
     let _ = compile_program(&ast, file, source, is_kernel, &mut bag);
     if !bag.is_empty() {
@@ -46,6 +51,11 @@ pub fn compile_to_asm(
     if !bag.is_empty() {
         return Err(bag.errors);
     }
+    ast.functions.retain(|f| {
+        !f.attrs.iter().any(|a| {
+            (a == "cfg:kernel" && !is_kernel) || (a == "cfg:user" && is_kernel)
+        })
+    });
 
     let _ = compile_program(&ast, file, source, is_kernel, &mut bag);
     if !bag.is_empty() {
@@ -194,4 +204,23 @@ pub fn generate_proof_map(
     let bs = ast.structs.iter().filter(|s| s.is_bitstruct).count();
     Ok(format!("{{\"veto_version\":\"0.5.0\",\"kernel\":{},\"functions\":{},\"mmio_caps\":{},\"port_caps\":{},\"msr_caps\":{},\"typestate_contracts\":{},\"bitstructs\":{},\"runtime_bounds_checks\":0}}",
         is_kernel, ast.functions.len(), mmio, port, msr, ts, bs))
+}
+
+pub fn compile_bench_runner(source: &str, file: &str, base_dir: &str) -> Result<(String, usize), ErrList> {
+    let mut bag = ErrorBag::default();
+    let mut lexer = Lexer::new(source);
+    let tokens = lexer.tokenize();
+    let mut parser = Parser::with_context(tokens, file, base_dir);
+    let mut ast = parser.parse_main(&mut bag);
+    if !bag.is_empty() { return Err(bag.errors); }
+    let benches: Vec<String> = ast.functions.iter().filter(|f| f.attrs.iter().any(|a| a == "bench")).map(|f| f.name.clone()).collect();
+    ast.functions.retain(|f| f.name != "main");
+    let mut c_code = compile_program(&ast, file, source, false, &mut bag);
+    if !bag.is_empty() { return Err(bag.errors); }
+    c_code.push_str("#include <stdio.h>\n#include <time.h>\nint main(void) {\n");
+    for b in &benches {
+        c_code.push_str(&format!("    clock_t t0_{} = clock(); for (int i = 0; i < 100000; i++) {}(); clock_t t1_{} = clock(); printf(\"[BENCH] {}: %.2f ms (100k iters)\\n\", 1000.0 * (t1_{} - t0_{}) / CLOCKS_PER_SEC);\n", b, b, b, b, b, b));
+    }
+    c_code.push_str("    return 0;\n}\n");
+    Ok((c_code, benches.len()))
 }

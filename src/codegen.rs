@@ -42,7 +42,7 @@ fn expr_to_c(expr: &Expr) -> String {
                 .collect();
             format!("(struct {}){{ {} }}", st, fs.join(", "))
         }
-        Expr::Index(arr, idx) => format!("{}[{}]", arr, expr_to_c(idx)),
+        Expr::Index(arr, idx) => format!("{}[{}]", arr, expr_to_c(idx)), Expr::FieldIndex(obj, f, idx) => format!("{}.{}[{}]", obj, f, expr_to_c(idx)), Expr::ArrayLit(els) => format!("{{{}}}", els.iter().map(expr_to_c).collect::<Vec<_>>().join(", ")),
         Expr::UnaryNot(inner) => format!("(!{})", expr_to_c(inner)),
         Expr::MethodCall(obj, method, args) => {
             let mut full_args = vec![if obj.ends_with("Arena") {
@@ -999,6 +999,18 @@ fn check_hw_contracts(
     if let Expr::Call(name, args) = expr {
         if let Some(callee) = program.functions.iter().find(|f| f.name == *name) {
             for attr in &callee.attrs {
+                if let Some(pre_cond) = attr.strip_prefix("pre:") {
+                    let mut call_env = env.clone();
+                    for (p, a) in callee.params.iter().zip(args.iter()) {
+                        if let Ok(rng) = eval_expr_range(a, env, arrays, sigs) {
+                            call_env.insert(p.name.clone(), rng);
+                        }
+                    }
+                    let rep = crate::proofgen::prove(pre_cond, &call_env);
+                    if rep.outcome != crate::proofgen::Outcome::Proven {
+                        bag.push(Stage::Verifier, file, line, format!("Precondition #[pre(\"{}\" )] failed for '{}': {}", pre_cond, callee.name, rep.text));
+                    }
+                }
                 for (prefix, tag) in [("mmio:", "#[mmio"), ("port:", "#[port"), ("msr:", "#[msr")] {
                     if let Some(rest) = attr.strip_prefix(prefix) {
                         if let Some((lo_s, hi_s)) = rest.split_once("..") {
@@ -1700,7 +1712,7 @@ fn emit_stmts(
                 }
                 out.push_str(&format!("{}{} = {};\n", indent, name, expr_to_c(value)));
             }
-            Stmt::IndexAssign {
+            Stmt::FieldIndexAssign { line, obj, field, index, value } => { let key = format!("{}.{}", obj, field); if let Some(info) = arrays.get(&key) { if let Ok((imin, imax)) = eval_expr_range(index, env, arrays, sigs) { if imin < 0 || imax >= info.len as i128 { bag.push(Stage::Verifier, file, *line, format!("OOB {}[0..{}]", key, info.len - 1)); } } } out.push_str(&format!("{}{}.{}[{}] = {};\n", indent, obj, field, expr_to_c(index), expr_to_c(value))); } Stmt::IndexAssign {
                 line,
                 name,
                 index,
@@ -2203,26 +2215,36 @@ subj_lo, subj_hi, cur
                 }
             }
             Stmt::Prove { line, cond } => {
-                #[cfg(feature = "inquisitor")]
-                {
-                    use crate::inquisitor::{Inquisitor, Verdict};
-                    let mut inq = Inquisitor::new(cond.trim(), source);
-                    if let Verdict::Reject = inq.auto_prove_with(env) {
-                        bag.push(
-                            Stage::Inquisitor,
-                            file,
-                            *line,
-                            "Inquisitor rejected the proof",
-                        );
+                let rep = crate::proofgen::prove(cond.trim(), env);
+                if rep.outcome != crate::proofgen::Outcome::Proven {
+                    #[cfg(feature = "inquisitor")]
+                    {
+                        use crate::inquisitor::{Inquisitor, Verdict};
+                        let mut inq = Inquisitor::new(cond.trim(), source);
+                        if let Verdict::Reject = inq.auto_prove_with(env) {
+                            bag.push(Stage::Inquisitor, file, *line, format!("Proof rejected: {}", rep.text));
+                        }
                     }
-                }
-                #[cfg(not(feature = "inquisitor"))]
-                {
-                    let _ = (&env, line);
+                    #[cfg(not(feature = "inquisitor"))]
+                    {
+                        bag.push(Stage::Verifier, file, *line, format!("Unproven invariant '{}': {}", cond.trim(), rep.text));
+                    }
                 }
             }
             Stmt::Return { line, expr } => {
                 check_hw_contracts(program, expr, func, env, arrays, sigs, file, *line, bag);
+                for attr in &func.attrs {
+                    if let Some(post_cond) = attr.strip_prefix("post:") {
+                        let mut ret_env = env.clone();
+                        if let Ok(rrng) = eval_expr_range(expr, env, arrays, sigs) {
+                            ret_env.insert("result".into(), rrng);
+                        }
+                        let rep = crate::proofgen::prove(post_cond, &ret_env);
+                        if rep.outcome != crate::proofgen::Outcome::Proven {
+                            bag.push(Stage::Verifier, file, *line, format!("Postcondition #[post(\"{}\" )] failed in '{}': {}", post_cond, func.name, rep.text));
+                        }
+                    }
+                }
                 if func.ret_min != i64::MIN || func.ret_max != i64::MAX {
                     match eval_expr_range(expr, env, arrays, sigs) {
                         Ok((ret_lo, ret_hi)) => {
@@ -2316,6 +2338,19 @@ int32_t serial_print(const char *s) { for (int32_t i = 0; s[i] != 0; i++) serial
 int32_t pci_read32(int32_t bus, int32_t slot, int32_t func, int32_t off) { uint32_t addr = 0x80000000U | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) | ((uint32_t)func << 8) | ((uint32_t)off & 0xFC); __asm__ volatile ("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8)); uint32_t v; __asm__ volatile ("inl %1, %0" : "=a"(v) : "Nd"((uint16_t)0xCFC)); return (int32_t)v; }
 int32_t pci_write32(int32_t bus, int32_t slot, int32_t func, int32_t off, int32_t val) { uint32_t addr = 0x80000000U | ((uint32_t)bus << 16) | ((uint32_t)slot << 11) | ((uint32_t)func << 8) | ((uint32_t)off & 0xFC); __asm__ volatile ("outl %0, %1" : : "a"(addr), "Nd"((uint16_t)0xCF8)); __asm__ volatile ("outl %0, %1" : : "a"((uint32_t)val), "Nd"((uint16_t)0xCFC)); return 0; }
 int32_t kernel_panic(int32_t code) { __asm__ volatile ("cli"); for(;;) __asm__ volatile ("hlt"); return code; }
+#if defined(__SSE2__)
+#include <emmintrin.h>
+int64_t simd_load128(int64_t addr) { __m128i v = _mm_loadu_si128((const __m128i *)(uintptr_t)addr); int64_t r; _mm_storel_epi64((__m128i *)&r, v); return r; }
+int64_t simd_cmpeq8(int64_t a, int64_t b) { __m128i va = _mm_set1_epi64x(a), vb = _mm_set1_epi64x(b); int64_t r; _mm_storel_epi64((__m128i *)&r, _mm_cmpeq_epi8(va, vb)); return r; }
+int32_t simd_movemask(int64_t v) { return _mm_movemask_epi8(_mm_set1_epi64x(v)); }
+int64_t simd_xor128(int64_t a, int64_t b) { return a ^ b; }
+#else
+int64_t simd_load128(int64_t addr) { return *(const int64_t *)(uintptr_t)addr; }
+int64_t simd_cmpeq8(int64_t a, int64_t b) { uint64_t r = 0; for (int i = 0; i < 8; i++) if (((a >> (i*8)) & 0xFF) == ((b >> (i*8)) & 0xFF)) r |= (0xFFULL << (i*8)); return (int64_t)r; }
+int32_t simd_movemask(int64_t v) { int32_t m = 0; for (int i = 0; i < 8; i++) if ((v >> (i*8 + 7)) & 1) m |= (1 << i); return m; }
+int64_t simd_xor128(int64_t a, int64_t b) { return a ^ b; }
+#endif
+int32_t ct_memcmp(int64_t a, int64_t b, int32_t len) { const volatile uint8_t *pa = (const volatile uint8_t *)(uintptr_t)a, *pb = (const volatile uint8_t *)(uintptr_t)b; uint8_t diff = 0; for (int32_t i = 0; i < len; i++) diff |= pa[i] ^ pb[i]; return diff == 0 ? 1 : 0; }
 int32_t cpu_reboot(void) { uint8_t g = 2; while (g & 2) __asm__ volatile ("inb %1, %0" : "=a"(g) : "Nd"((uint16_t)0x64)); __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0xFE), "Nd"((uint16_t)0x64)); return 0; }
 struct idt_entry { uint16_t base_lo; uint16_t sel; uint8_t always0; uint8_t flags; uint16_t base_hi; } __attribute__((packed));
 struct idt_ptr { uint16_t limit; uint32_t base; } __attribute__((packed));
@@ -2813,6 +2848,11 @@ pub fn compile_program(
             ret_max: 0,
         },
     );
+    sigs.insert("simd_load128".into(), FnSig { params: vec![("addr".into(), 0, i64::MAX)], ret_min: i64::MIN, ret_max: i64::MAX });
+    sigs.insert("simd_cmpeq8".into(), FnSig { params: vec![("a".into(), i64::MIN, i64::MAX), ("b".into(), i64::MIN, i64::MAX)], ret_min: i64::MIN, ret_max: i64::MAX });
+    sigs.insert("simd_movemask".into(), FnSig { params: vec![("v".into(), i64::MIN, i64::MAX)], ret_min: 0, ret_max: 65535 });
+    sigs.insert("simd_xor128".into(), FnSig { params: vec![("a".into(), i64::MIN, i64::MAX), ("b".into(), i64::MIN, i64::MAX)], ret_min: i64::MIN, ret_max: i64::MAX });
+    sigs.insert("ct_memcmp".into(), FnSig { params: vec![("a".into(), 0, i64::MAX), ("b".into(), 0, i64::MAX), ("len".into(), 0, 65535)], ret_min: 0, ret_max: 1 });
     sigs.insert(
         "gfx_draw_gun".into(),
         FnSig {
@@ -2875,6 +2915,8 @@ pub fn compile_program(
         for f in &st.fields {
             if let Some(bw) = f.bit_width {
                 c_out.push_str(&format!("    uint32_t {} : {};\n", f.name, bw));
+            } else if let Some(alen) = f.array_len {
+                c_out.push_str(&format!("    int32_t {}[{}];\n", f.name, alen));
             } else {
                 c_out.push_str(&format!("    int32_t {};\n", f.name));
             }
@@ -3057,7 +3099,7 @@ static struct {}_Arena {} = {{ .len = 0 }};
             }
             if let Some(flist) = struct_fields_map.get(&p.type_name) {
                 env.insert(p.name.clone(), (0, 0));
-                for (fname, fmin, fmax) in flist {
+                if let Some(st_def) = program.structs.iter().find(|s| s.name == p.type_name) { for fd in &st_def.fields { if let Some(alen) = fd.array_len { arrays.insert(format!("{}.{}", p.name, fd.name), ArrayInfo { len: alen, elem_min: fd.min_val as i128, elem_max: fd.max_val as i128 }); } } } for (fname, fmin, fmax) in flist {
                     let key = format!("{}.{}", p.name, fname);
                     env.insert(key.clone(), (*fmin, *fmax));
                     declared.insert(key, (*fmin, *fmax));

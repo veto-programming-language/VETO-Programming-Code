@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Fn,
+    Pub,
     Struct,
     Arena,
     Comptime,
@@ -180,6 +181,7 @@ impl Lexer {
                     }
                     let kind = match word.as_str() {
                         "fn" => TokenKind::Fn,
+                        "pub" => TokenKind::Pub,
                         "struct" => TokenKind::Struct,
                         "arena" => TokenKind::Arena,
                         "comptime" => TokenKind::Comptime,

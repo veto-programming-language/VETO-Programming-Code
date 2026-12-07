@@ -1,4 +1,4 @@
-# VETO (v0.5.0)
+# VETO (v0.6.0)
 
 Veto is experimental mess with very strict compiler.
 
